@@ -11,12 +11,13 @@ import {
 } from "eve/channels/slack";
 import { call } from "eve/events";
 import { record, type RecentMessage } from "../lib/recent-memory.js";
+import { mentionedPeople, nameForSlackId } from "../lib/people.js";
 
-// Attributes an inbound Slack message to a human-readable label, falling
-// back through the fields eve gives us on `SlackAuthor`.
+// Attributes an inbound Slack message to a human-readable label. The fixed
+// Steven/Amy map wins over Slack profile names, which can be nicknames.
 function authorLabel(author: SlackMessage["author"]): string {
   if (!author) return "someone";
-  return author.fullName ?? author.userName ?? `<@${author.userId}>`;
+  return nameForSlackId(author.userId) ?? author.fullName ?? author.userName ?? `<@${author.userId}>`;
 }
 
 // Captures an inbound message into the cross-conversation rolling window
@@ -50,8 +51,7 @@ function formatSlackTimestamp(ts: string): string {
 
 // Shared body for every inbound hook: capture into the rolling window and
 // inject sender name + human-readable time (eve gives the model a raw Slack
-// user id and raw `ts`; `message.author.fullName` is filled in by
-// `messageContext.users` below for mentions/DMs). eve's
+// user id and raw `ts`; names come from the fixed map in lib/people.ts). eve's
 // default renderer still posts the "Thinking..." status, so hooks don't.
 // An edit re-runs the hook for a message we already recorded, so skip the
 // write then to avoid a duplicate entry in the window.
@@ -63,6 +63,8 @@ function inboundResult(ctx: SlackContext & { readonly edit?: unknown }, message:
   const context = [
     `The sender of this message is ${sender}${senderId}. It was sent at ${formatSlackTimestamp(message.ts)} (New York time).`,
   ];
+  const mentioned = mentionedPeople(message.text);
+  if (mentioned.length > 0) context.push(`In this message, ${mentioned.join("; ")}.`);
 
   return { auth: defaultSlackAuth(message, ctx), context };
 }
@@ -155,12 +157,19 @@ const puarRenderer = defineSlackRenderer({
 
 export default slackChannel({
   credentials: connectSlackCredentials("slack/puar"),
-  // Resolve sender display/real names via `users.info` (needs `users:read`;
-  // a failed lookup is skipped and the message still delivers). Mentions and
-  // DMs are resolved before the hook runs, so `authorLabel` gets the name;
-  // un-mentioned replies are resolved after, so the model's <sender> block
-  // carries the name even though our context line falls back to the ID.
-  messageContext: { users: true },
+  // Puts each sender's name in the model's <sender> block. Steven and Amy come
+  // straight from the fixed map (no API call), so Puar sees their names
+  // instead of raw IDs. Anyone else falls back to Slack's `users.info`
+  // (needs `users:read`; a failed lookup is skipped and the message still
+  // delivers).
+  messageContext: {
+    users: {
+      resolve: async ({ userId }, next) => {
+        const name = nameForSlackId(userId);
+        return name ? { displayName: name, realName: name } : next();
+      },
+    },
+  },
   onAppMention: onAddressed,
   onDirectMessage: onAddressed,
   onMessage: onThreadReply,
