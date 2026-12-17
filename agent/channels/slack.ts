@@ -2,12 +2,15 @@ import { connectSlackCredentials } from "@vercel/connect/eve";
 import {
   Card,
   Image,
-  slackChannel,
   defaultSlackAuth,
+  defineSlackRenderer,
+  slackChannel,
   type SlackContext,
+  type SlackInboundMessageContext,
   type SlackMessage,
 } from "eve/channels/slack";
-import { record, currentThread, type RecentMessage } from "../lib/recent-memory.js";
+import { call } from "eve/events";
+import { record, type RecentMessage } from "../lib/recent-memory.js";
 
 // Attributes an inbound Slack message to a human-readable label, falling
 // back through the fields eve gives us on `SlackAuthor`.
@@ -16,17 +19,7 @@ function authorLabel(author: SlackMessage["author"]): string {
   return author.fullName ?? author.userName ?? `<@${author.userId}>`;
 }
 
-// The eve internal `firstNonEmptyLine` isn't exported, so we replicate it
-// here to keep the `message.completed` default behavior byte-for-byte.
-function firstNonEmptyLine(text: string): string | undefined {
-  for (const line of text.split(/\r?\n/u)) {
-    const trimmed = line.trim();
-    if (trimmed.length > 0) return trimmed;
-  }
-  return undefined;
-}
-
-// Captures an inbound mention/DM into the cross-conversation rolling window
+// Captures an inbound message into the cross-conversation rolling window
 // before dispatch. Fire-and-forget: `record` never throws, but we don't want
 // a slow Redis write to delay turn dispatch.
 function recordInbound(message: SlackMessage): void {
@@ -55,102 +48,121 @@ function formatSlackTimestamp(ts: string): string {
   return NY_TIMESTAMP_FORMAT.format(new Date(Number(ts) * 1000));
 }
 
-// Shared body for the mention/DM hooks. We override the defaults to capture into
-// the rolling window and to inject sender name + human-readable time (eve only
-// gives the model a raw Slack user id and raw `ts`, deliberately skipping profile
-// lookups; `message.author.fullName`/`userName` are already resolved by eve, so
-// this needs no extra API call). We restore the "Thinking..." indicator the
-// default posts (replacing onAppMention/onDirectMessage replaces both auth AND
-// typing), then defer to the default auth derivation. Typing is best-effort: a
-// hiccup there must never drop the inbound message.
-async function dispatchInbound(ctx: SlackContext, message: SlackMessage) {
-  try {
-    await ctx.thread.startTyping("Thinking...");
-  } catch {
-    // best-effort indicator
-  }
-  recordInbound(message);
+// Shared body for every inbound hook: capture into the rolling window and
+// inject sender name + human-readable time (eve gives the model a raw Slack
+// user id and raw `ts`; `message.author.fullName` is filled in by
+// `messageContext.users` below for mentions/DMs). eve's
+// default renderer still posts the "Thinking..." status, so hooks don't.
+// An edit re-runs the hook for a message we already recorded, so skip the
+// write then to avoid a duplicate entry in the window.
+function inboundResult(ctx: SlackContext & { readonly edit?: unknown }, message: SlackMessage) {
+  if (!ctx.edit) recordInbound(message);
 
   const sender = authorLabel(message.author);
   const senderId = message.author?.userId ? ` (Slack ID ${message.author.userId})` : "";
-  const context = [`The sender of this message is ${sender}${senderId}. It was sent at ${formatSlackTimestamp(message.ts)} (New York time).`];
+  const context = [
+    `The sender of this message is ${sender}${senderId}. It was sent at ${formatSlackTimestamp(message.ts)} (New York time).`,
+  ];
 
   return { auth: defaultSlackAuth(message, ctx), context };
 }
 
+// Mentions and DMs: always answer.
+function onAddressed(ctx: SlackContext, message: SlackMessage) {
+  return inboundResult(ctx, message);
+}
+
+const THREAD_GUIDANCE =
+  "You are part of this Slack thread, so you see replies people send each other. This " +
+  "reply doesn't mention you. Answer only if it's meant for you; otherwise call `no_reply`.";
+
+// Un-mentioned replies in threads Puar is already part of. eve sends
+// `app_mention` and DMs to the hooks above, so this sees plain channel
+// messages only. A thread has an active session when Puar was mentioned in it
+// (root or reply) or when Puar posted its root (e.g. a reminder nag), so
+// `isSubscribed()` covers both. Puar decides per message whether to answer
+// and calls `no_reply` otherwise; `status: "deferred"` keeps the thread free
+// of a "Thinking..." status unless it actually acts. Requires the
+// `message.channels`/`channels:history` (and `message.groups`/
+// `groups:history` for private channels) events and scopes on the Connect app.
+async function onThreadReply(ctx: SlackInboundMessageContext, message: SlackMessage) {
+  // eve already drops Puar's own posts; also ignore other bots.
+  if (message.author?.isBot !== false) return null;
+  // Mentions belong to onAppMention; eve already drops the `message` copy of
+  // one, but guard anyway so a mention can never start a second turn.
+  if (ctx.isBotMentioned()) return null;
+  // An edit only reaches a thread that already has a session.
+  const followed = ctx.edit || (message.threadTs !== message.ts && (await ctx.isSubscribed()));
+  if (!followed) return null;
+
+  return {
+    ...inboundResult(ctx, message),
+    status: "deferred" as const,
+    guidance: THREAD_GUIDANCE,
+    // Side chat ("lol") arriving while Puar is mid-answer must wait for that
+    // turn instead of steering it — otherwise a `no_reply` decision about the
+    // side chat could end the turn and drop the original answer.
+    turnPolicy: "queue" as const,
+  };
+}
+
+// Wraps eve's default rendering (replies, status, task cards) with two
+// additions: generated images post as a native Block Kit image, and Puar's
+// replies are recorded into the rolling-memory window.
+//
 // Slack only auto-unfurls bare, standalone URLs, and treats bot-posted links
 // conservatively — so a generated image URL dropped into the reply text renders
-// as a link chip, not a picture. Instead, when generate_puar_image finishes, we
-// post the result as a native Block Kit image so it always shows inline. The
-// model still shares the raw URL in its reply as a fallback for channels that
-// don't render image blocks (eve web, etc.).
-export default slackChannel({
-  credentials: connectSlackCredentials("slack/puar"),
-
-  // Pre-dispatch: capture into the rolling-memory window, then defer to the
-  // default auth derivation so dispatch behavior is unchanged.
-  onAppMention: dispatchInbound,
-  onDirectMessage: dispatchInbound,
-
+// as a link chip, not a picture. The model still shares the raw URL in its
+// reply as a fallback for channels that don't render image blocks (eve web).
+const puarRenderer = defineSlackRenderer({
   events: {
-    async "action.result"(data, channel) {
-      const result = data.result;
-      if (result?.kind !== "tool-result") return;
-      if (result.toolName !== "generate_puar_image") return;
+    async "call.settled"(event, ctx, next) {
+      await next();
+      if (event.data.outcome !== "completed") return;
+      if (call(ctx.view, event.data.callId)?.name !== "generate_puar_image") return;
 
-      const output = result.output as { imageUrl?: string; scene?: string } | null;
+      const output = event.data.output as { imageUrl?: string; scene?: string } | null | undefined;
       if (!output?.imageUrl) return;
 
       const alt = output.scene ?? "Puar";
-      await channel.thread.post({
+      await ctx.channel.thread.post({
         card: Card({ children: [Image({ url: output.imageUrl, alt })] }),
         fallbackText: alt,
       });
     },
 
-    // Replicates eve's default `turn.started` (reset typing-throttle state,
-    // start the "Working..." indicator) and additionally records the
-    // current thread so the rolling-memory store can dedup against it.
-    async "turn.started"(_data, channel) {
-      channel.state.pendingToolCallMessage = null;
-      channel.state.lastReasoningTypingAtMs = null;
-      channel.state.lastReasoningTypingStatus = null;
-      await channel.thread.startTyping("Working...");
+    async "content.completed"(event, ctx, next) {
+      await next(); // eve posts the reply
+      const { kind, phase, value } = event.data;
+      if (phase !== "reply" || kind !== "text" || typeof value !== "string" || !value) return;
 
-      if (!channel.state.channelId || !channel.state.threadTs) return;
-      const channelId = channel.state.channelId;
-      const threadTs = channel.state.threadTs;
-      currentThread.update(() => ({ channelId, threadTs }));
-    },
-
-    // Replicates eve's default `message.completed` (stash pre-tool
-    // narration, clear it once the turn resolves, post the reply or start
-    // an empty typing indicator) and additionally records Puar's posted
-    // reply into the rolling-memory window.
-    async "message.completed"(data, channel) {
-      if (data.finishReason === "tool-calls") {
-        channel.state.pendingToolCallMessage = data.message ? (firstNonEmptyLine(data.message) ?? null) : null;
-        return;
-      }
-      channel.state.pendingToolCallMessage = null;
-
-      if (!data.message) {
-        await channel.thread.startTyping();
-        return;
-      }
-
-      const posted = await channel.thread.post(data.message);
-      if (!posted.id || !channel.state.channelId) return;
-
+      const { channelId, threadTs } = ctx.channel.state;
+      if (!channelId) return;
+      // The default renderer doesn't hand back the posted message's ts, so
+      // score the entry by "now"; it only orders the rolling window.
       const entry: RecentMessage = {
-        ts: posted.id,
-        channelId: channel.state.channelId,
-        threadTs: channel.state.threadTs ?? undefined,
+        ts: (Date.now() / 1000).toFixed(6),
+        channelId,
+        threadTs: threadTs ?? undefined,
         authorLabel: "Puar",
         isPuar: true,
-        text: data.message,
+        text: value,
       };
       void record(entry);
     },
   },
+});
+
+export default slackChannel({
+  credentials: connectSlackCredentials("slack/puar"),
+  // Resolve sender display/real names via `users.info` (needs `users:read`;
+  // a failed lookup is skipped and the message still delivers). Mentions and
+  // DMs are resolved before the hook runs, so `authorLabel` gets the name;
+  // un-mentioned replies are resolved after, so the model's <sender> block
+  // carries the name even though our context line falls back to the ID.
+  messageContext: { users: true },
+  onAppMention: onAddressed,
+  onDirectMessage: onAddressed,
+  onMessage: onThreadReply,
+  renderers: [puarRenderer],
 });

@@ -1,5 +1,4 @@
 import { Redis } from "@upstash/redis";
-import { defineState } from "eve/context";
 
 export interface RecentMessage {
   ts: string;
@@ -30,15 +29,17 @@ function getClient(): Redis | null {
   return client;
 }
 
-// Holds the live Slack thread (channelId + threadTs) so the instructions
-// resolver (agent/instructions/recent-memory.ts) can exclude it from the
-// injected rolling-memory window — those messages are already visible in the
-// conversation history, so re-injecting them would just be dedup noise. Written
-// by the Slack channel's turn.started handler; read here on render.
-export const currentThread = defineState<{ channelId: string; threadTs: string } | null>(
-  "puar.current-thread",
-  () => null,
-);
+// The live Slack thread for a session, read from the metadata eve's Slack
+// channel records (`channelId`/`threadTs`). Tools and dynamic instructions both
+// expose it as `ctx.channel.metadata`. Null outside Slack (eve web, schedules
+// before their first post, etc.).
+export function slackThreadOf(channel: {
+  readonly metadata: Readonly<Record<string, unknown>>;
+}): { channelId: string; threadTs: string | null } | null {
+  const { channelId, threadTs } = channel.metadata;
+  if (typeof channelId !== "string" || channelId.length === 0) return null;
+  return { channelId, threadTs: typeof threadTs === "string" ? threadTs : null };
+}
 
 export async function record(msg: RecentMessage): Promise<void> {
   const r = getClient();

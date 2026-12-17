@@ -11,7 +11,7 @@ import {
   formatReminderBody,
   nycWeekday,
 } from "../lib/reminders.js";
-import { currentThread } from "../lib/recent-memory.js";
+import { slackThreadOf } from "../lib/recent-memory.js";
 
 export default defineTool({
   description:
@@ -49,13 +49,13 @@ export default defineTool({
           "('every Monday'). Defaults to today's weekday. Ignored for daily.",
       ),
   }),
-  async execute({ text, dueDate, frequency, dayOfWeek }) {
+  async execute({ text, dueDate, frequency, dayOfWeek }, ctx) {
     const token = requireGithubToken("set reminders");
 
     // Nudges land in whatever Slack channel this reminder was created from.
     // Created outside Slack (e.g. no live thread), there's nowhere to nag, so
     // the reminder is still saved but won't be nudged about.
-    const channelId = currentThread.get()?.channelId;
+    const channelId = slackThreadOf(ctx.channel)?.channelId;
 
     // Only weekly reminders carry a day, so a stale dayOfWeek can never sit in
     // metadata contradicting a daily cadence. Unspecified means "same weekday

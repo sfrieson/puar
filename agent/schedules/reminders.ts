@@ -12,7 +12,7 @@ export default defineSchedule({
   // daily nudge. Runs every day; weekly reminders are filtered out on the days
   // they aren't due, so there's no second cron to keep in sync.
   cron: "0 15 * * *",
-  run({ receive, waitUntil, appAuth }) {
+  run({ to, waitUntil, appAuth }) {
     waitUntil(
       (async () => {
         const reminders = await listOpenReminders();
@@ -28,16 +28,16 @@ export default defineSchedule({
               r.frequency === "weekly"
                 ? " This is a weekly reminder, so frame it as a weekly check-in."
                 : "";
-            return receive(slack, {
-              message:
+            return to(slack, { channelId: r.channelId })
+              .send(
                 `Post a short, friendly Slack nudge reminding about this still-open ` +
-                `reminder (#${r.number}): "${r.title}".${due}${cadence} Keep it to one line. Tell them ` +
-                `to let you know when it's handled so you can close it. Do not use any tools.`,
-              target: { channelId: r.channelId },
-              auth: appAuth,
-            }).catch((err) => {
-              console.error("reminder nag failed", r.number, err);
-            });
+                  `reminder (#${r.number}): "${r.title}".${due}${cadence} Keep it to one line. Tell them ` +
+                  `to let you know when it's handled so you can close it. Do not use any tools.`,
+                { auth: appAuth },
+              )
+              .catch((err: unknown) => {
+                console.error("reminder nag failed", r.number, err);
+              });
           }),
         );
       })(),
