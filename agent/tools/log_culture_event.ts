@@ -1,6 +1,7 @@
 import { defineTool } from "eve/tools";
 import { z } from "zod";
 import { logEvent, summarize, tally, cultureYearOf } from "../lib/culture.js";
+import { removeNote } from "../lib/culture-profile.js";
 
 export default defineTool({
   description:
@@ -22,9 +23,14 @@ export default defineTool({
         "Total dollars for both of them combined (e.g. $30 each → 60). 0 if free.",
       ),
     note: z.string().optional().describe("Optional short note, e.g. who went or a reaction."),
+    planId: z
+      .string()
+      .optional()
+      .describe("If this was a saved plan, its id, so the plan is cleared."),
   }),
-  async execute(input) {
+  async execute({ planId, ...input }) {
     const event = await logEvent(input);
+    if (planId) await removeNote("plan", planId);
     const t = await tally(cultureYearOf(event.date));
     return { logged: event, tally: summarize(t) };
   },

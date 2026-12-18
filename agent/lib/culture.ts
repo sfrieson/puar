@@ -56,7 +56,7 @@ function yearLabel(year: string): string {
 
 const keyFor = (year: string) => `puar:culture:${year}`;
 
-function requireRedis() {
+export function requireRedis() {
   const r = getRedis();
   if (!r) {
     throw new Error(
@@ -67,11 +67,11 @@ function requireRedis() {
 }
 
 // @upstash/redis auto-parses JSON values, so a value may already be an object.
-function parseEvent(value: unknown): CultureEvent | null {
-  if (value && typeof value === "object") return value as CultureEvent;
+export function parseJson<T>(value: unknown): T | null {
+  if (value && typeof value === "object") return value as T;
   if (typeof value !== "string") return null;
   try {
-    return JSON.parse(value) as CultureEvent;
+    return JSON.parse(value) as T;
   } catch {
     return null;
   }
@@ -99,7 +99,7 @@ export async function listEvents(year: string): Promise<CultureEvent[]> {
   const r = requireRedis();
   const raw = (await r.hgetall<Record<string, unknown>>(keyFor(year))) ?? {};
   return Object.values(raw)
-    .map(parseEvent)
+    .map((v) => parseJson<CultureEvent>(v))
     .filter((e): e is CultureEvent => e !== null)
     .sort((a, b) => a.date.localeCompare(b.date));
 }
