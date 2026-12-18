@@ -30,8 +30,9 @@ export default defineSchedule({
           list,
           "This post starts its own thread in the channel; they'll reply in it.",
           "Ask how it went, like a friend who wants the gossip. Keep it short; one message. " +
-            "Don't call any tools now. When they reply: if they went, log it with log_culture_event " +
-            "(ask the combined cost if you don't know it, and pass the planId), ask one quick follow-up " +
+            "Don't call any tools now. When they reply: if they went, check culture_tally first; if it's " +
+            "already logged, just remove the plan with remove_culture_note. Otherwise log it with " +
+            "log_culture_event (ask the combined cost if you don't know it, and pass the planId). Then ask one quick follow-up " +
             "about what they liked or didn't, and save what you learn with note_taste. " +
             "If they didn't go, remove the plan with remove_culture_note.",
         ].join("\n\n");
