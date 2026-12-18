@@ -1,4 +1,4 @@
-import { Redis } from "@upstash/redis";
+import { getRedis as getClient } from "./redis.js";
 
 export interface RecentMessage {
   ts: string;
@@ -12,22 +12,6 @@ export interface RecentMessage {
 const MAX = Number(process.env.RECENT_MEMORY_SIZE ?? 30);
 const KEY = "puar:recent-messages";
 const TTL_SECONDS = 48 * 60 * 60;
-
-// Lazily construct the Redis client only when both env vars are present, and
-// cache the result (including `null`) so we don't re-check the env every call.
-// Mirrors the FLORA_API_KEY guard in agent/tools/generate_puar_image.ts: the
-// feature must degrade to a no-op when Redis isn't configured, so Puar keeps
-// working without it.
-let client: Redis | null | undefined;
-
-function getClient(): Redis | null {
-  if (client !== undefined) return client;
-
-  const url = process.env.UPSTASH_REDIS_REST_URL;
-  const token = process.env.UPSTASH_REDIS_REST_TOKEN;
-  client = url && token ? Redis.fromEnv() : null;
-  return client;
-}
 
 // The live Slack thread for a session, read from the metadata eve's Slack
 // channel records (`channelId`/`threadTs`). Tools and dynamic instructions both
