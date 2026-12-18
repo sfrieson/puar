@@ -76,7 +76,8 @@ function onAddressed(ctx: SlackContext, message: SlackMessage) {
 
 const THREAD_GUIDANCE =
   "You are part of this Slack thread, so you see replies people send each other. This " +
-  "reply doesn't mention you. Answer only if it's meant for you; otherwise call `no_reply`.";
+  "reply doesn't mention you. Answer only if it's meant for you; otherwise call `no_reply` " +
+  "right away, without writing any text first.";
 
 // Un-mentioned replies in threads Puar is already part of. eve sends
 // `app_mention` and DMs to the hooks above, so this sees plain channel
@@ -116,8 +117,58 @@ async function onThreadReply(ctx: SlackInboundMessageContext, message: SlackMess
 // conservatively — so a generated image URL dropped into the reply text renders
 // as a link chip, not a picture. The model still shares the raw URL in its
 // reply as a fallback for channels that don't render image blocks (eve web).
+//
+// It also shows a typing indicator while Puar writes a reply. Un-mentioned
+// thread replies use `status: "deferred"` so a `no_reply` turn leaves no
+// trace, but that means eve shows no status unless Puar calls a tool, and a
+// plain text reply never does. So when reply text starts streaming (by then
+// Puar has decided to answer), set the status ourselves. Slack clears it when
+// the reply posts; we clear it again when the turn settles in case none did.
+const TYPING_STATUS = "is typing...";
+const typingTurns = new Set<string>();
+
 const puarRenderer = defineSlackRenderer({
   events: {
+    async "content.delta"(event, ctx, next) {
+      await next();
+      // Only the first record of a part carries its kind.
+      const turnId = event.scope?.turnId;
+      if (event.data.kind !== "text" || !turnId || typingTurns.has(turnId)) return;
+      // turn.settled may land on another instance; keep this from growing.
+      if (typingTurns.size >= 500) typingTurns.clear();
+      typingTurns.add(turnId);
+      try {
+        await ctx.channel.thread.startTyping(TYPING_STATUS);
+      } catch {
+        // A missing indicator isn't worth failing the reply over.
+      }
+    },
+
+    // Staying quiet: if a stray bit of text already raised the indicator,
+    // drop it as soon as the model starts calling `no_reply` (the first
+    // `call.input` record names the tool), not when the turn ends.
+    async "call.input"(event, ctx, next) {
+      await next();
+      const turnId = event.scope?.turnId;
+      if (event.data.name !== "no_reply" || !turnId || !typingTurns.delete(turnId)) return;
+      try {
+        await ctx.channel.thread.startTyping();
+      } catch {
+        // Slack drops the status on its own after a while.
+      }
+    },
+
+    async "turn.settled"(event, ctx, next) {
+      await next();
+      const turnId = event.scope?.turnId;
+      if (!turnId || !typingTurns.delete(turnId)) return;
+      try {
+        await ctx.channel.thread.startTyping(); // no argument clears it
+      } catch {
+        // Slack drops the status on its own after a while.
+      }
+    },
+
     async "call.settled"(event, ctx, next) {
       await next();
       if (event.data.outcome !== "completed") return;
