@@ -49,9 +49,10 @@ export default defineTool({
     "Generate an image of Puar in a described situation using Flora AI. Pass a " +
     "vivid, specific one-line scene (subject, action, setting, mood), e.g. " +
     "'Puar sipping coffee in a rainy Williamsburg cafe at dusk.' The technique " +
-    "already depicts Puar, so you don't need to explain who Puar is. Each call " +
-    "costs money and takes ~10-40s, so use it when someone actually asks for a " +
-    "picture of Puar. Returns an image URL you can share in your reply.",
+    "already depicts Puar, so you don't need to explain who Puar is. Use it " +
+    "freely, without asking first, whenever a picture would add to the " +
+    "conversation: a bit, a reaction, a scene someone describes. Generation is " +
+    "free; it takes ~10-40s. Returns an image URL you can share in your reply.",
   inputSchema: z.object({
     scene: z
       .string()
